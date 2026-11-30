@@ -1,6 +1,7 @@
 package com.eventmanagment.dto;
 
 import com.eventmanagment.entity.User;
+import com.fasterxml.jackson.annotation.JsonProperty;
 import jakarta.validation.constraints.Email;
 import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.Size;
@@ -23,6 +24,7 @@ public class UserDTO {
     @Size(max = 30, message = "Phone must not exceed 30 characters")
     private String phone;
 
+    @JsonProperty(access = JsonProperty.Access.WRITE_ONLY)
     @Size(min = 6, max = 100, message = "Password must be between 6 and 100 characters")
     private String password;
 

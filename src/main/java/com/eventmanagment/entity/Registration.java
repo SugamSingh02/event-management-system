@@ -24,7 +24,7 @@ public class Registration {
     private User user;
 
     @NotBlank(message = "Registration status is required")
-    @Column(nullable = false)
+    @Column(nullable = false, length = 20)
     private String status;
 
     @CreationTimestamp

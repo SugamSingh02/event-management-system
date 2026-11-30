@@ -7,12 +7,16 @@ import com.eventmanagment.repository.EventRepository;
 import com.eventmanagment.repository.RegistrationRepository;
 import com.eventmanagment.repository.UserRepository;
 import org.springframework.boot.CommandLineRunner;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
+import org.springframework.context.annotation.Profile;
 import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.stereotype.Component;
 
 import java.time.LocalDateTime;
 
 @Component
+@Profile("!prod")
+@ConditionalOnProperty(name = "app.demo-seed.enabled", havingValue = "true")
 public class DataSeeder implements CommandLineRunner {
 
     private final EventRepository eventRepository;

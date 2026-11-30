@@ -1,311 +1,183 @@
 package com.eventmanagment.service;
 
+import com.eventmanagment.dao.AuditLogDao;
 import com.eventmanagment.dto.UserDTO;
 import com.eventmanagment.entity.User;
+import com.eventmanagment.exception.BusinessRuleException;
 import com.eventmanagment.exception.ResourceNotFoundException;
+import com.eventmanagment.model.UserRole;
 import com.eventmanagment.repository.UserRepository;
-
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.security.access.AccessDeniedException;
 import org.springframework.security.crypto.password.PasswordEncoder;
-import org.springframework.security.core.Authentication;
-import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
 
 import java.util.List;
 import java.util.Locale;
-import java.util.stream.Collectors;
 
 @Service
 public class UserService {
 
     private final UserRepository userRepository;
     private final PasswordEncoder passwordEncoder;
+    private final AuthenticatedUserProvider authenticatedUserProvider;
+    private final AuditLogDao auditLogDao;
+
+    @Autowired
+    public UserService(
+            UserRepository userRepository,
+            PasswordEncoder passwordEncoder,
+            AuthenticatedUserProvider authenticatedUserProvider,
+            AuditLogDao auditLogDao) {
+        this.userRepository = userRepository;
+        this.passwordEncoder = passwordEncoder;
+        this.authenticatedUserProvider = authenticatedUserProvider;
+        this.auditLogDao = auditLogDao;
+    }
 
     public UserService(
             UserRepository userRepository,
             PasswordEncoder passwordEncoder) {
-
-        this.userRepository = userRepository;
-        this.passwordEncoder = passwordEncoder;
+        this(userRepository, passwordEncoder, new AuthenticatedUserProvider(userRepository), null);
     }
 
-    // --------------------------------------------------
-    // Public registration
-    // --------------------------------------------------
-
+    @Transactional
     public UserDTO registerUser(UserDTO dto) {
+        String normalizedEmail = normalizeEmail(dto.getEmail());
+        String normalizedName = normalizeText(dto.getName());
+        String normalizedPassword = dto.getPassword() == null ? "" : dto.getPassword();
 
-        String normalizedEmail =
-                dto.getEmail() == null
-                        ? ""
-                        : dto.getEmail().trim().toLowerCase(Locale.ROOT);
-
-        String normalizedName =
-                dto.getName() == null
-                        ? ""
-                        : dto.getName().trim();
-
-        String normalizedPassword =
-                dto.getPassword() == null
-                        ? ""
-                        : dto.getPassword();
-
-        if (normalizedEmail.isBlank()
-                || normalizedName.isBlank()
-                || normalizedPassword.isBlank()) {
-
-            throw new IllegalArgumentException(
-                    "Name, email and password are required"
-            );
+        if (normalizedEmail.isBlank() || normalizedName.isBlank() || normalizedPassword.isBlank()) {
+            throw new IllegalArgumentException("Name, email and password are required");
         }
 
         if (userRepository.findByEmail(normalizedEmail).isPresent()) {
-            throw new IllegalArgumentException(
-                    "User with this email already exists"
-            );
+            throw new BusinessRuleException("DUPLICATE_EMAIL", "User with this email already exists");
         }
 
         User user = new User();
-
         user.setName(normalizedName);
         user.setEmail(normalizedEmail);
         user.setPhone(dto.getPhone());
-
-        // Public registration always creates an ATTENDEE.
-        // The client cannot choose ADMIN or ORGANIZER.
-        user.setRole("ATTENDEE");
-
-        user.setPassword(
-                passwordEncoder.encode(normalizedPassword)
-        );
+        // Public self-registration is strictly restricted to ATTENDEE.
+        user.setRole(UserRole.ATTENDEE.name());
+        user.setPassword(passwordEncoder.encode(normalizedPassword));
 
         User saved = userRepository.save(user);
-
+        recordAudit(saved.getEmail(), "USER_REGISTERED", saved.getId(), "Self-registered as ATTENDEE");
         return UserDTO.fromEntity(saved);
     }
 
-    // --------------------------------------------------
-    // Admin user creation
-    // --------------------------------------------------
-
+    @Transactional
     public UserDTO createUser(UserDTO dto) {
+        User currentUser = authenticatedUserProvider.getAuthenticatedUser();
 
-        User currentUser = getAuthenticatedUser();
-
-        if (!currentUser.getRole().equals("ADMIN")) {
-            throw new AccessDeniedException(
-                    "Only administrators can create users"
-            );
+        if (UserRole.fromString(currentUser.getRole()) != UserRole.ADMIN) {
+            throw new AccessDeniedException("Only administrators can create users");
         }
 
-        String normalizedEmail =
-                dto.getEmail() == null
-                        ? ""
-                        : dto.getEmail().trim().toLowerCase(Locale.ROOT);
+        String normalizedEmail = normalizeEmail(dto.getEmail());
+        String normalizedName = normalizeText(dto.getName());
+        String normalizedPassword = dto.getPassword() == null ? "" : dto.getPassword();
 
-        String normalizedName =
-                dto.getName() == null
-                        ? ""
-                        : dto.getName().trim();
-
-        String normalizedRole =
-                dto.getRole() == null
-                        ? ""
-                        : dto.getRole().trim().toUpperCase(Locale.ROOT);
-
-        String normalizedPassword =
-                dto.getPassword() == null
-                        ? ""
-                        : dto.getPassword();
-
-        if (normalizedEmail.isBlank()
-                || normalizedName.isBlank()
-                || normalizedRole.isBlank()
-                || normalizedPassword.isBlank()) {
-
-            throw new IllegalArgumentException(
-                    "Name, email, password and role are required"
-            );
+        if (normalizedEmail.isBlank() || normalizedName.isBlank() || normalizedPassword.isBlank()) {
+            throw new IllegalArgumentException("Name, email, password and role are required");
         }
 
-        validateRole(normalizedRole);
+        UserRole validatedRole = UserRole.fromString(dto.getRole());
 
         if (userRepository.findByEmail(normalizedEmail).isPresent()) {
-            throw new IllegalArgumentException(
-                    "User with this email already exists"
-            );
+            throw new BusinessRuleException("DUPLICATE_EMAIL", "User with this email already exists");
         }
 
         User user = new User();
-
         user.setName(normalizedName);
         user.setEmail(normalizedEmail);
         user.setPhone(dto.getPhone());
-        user.setPassword(
-                passwordEncoder.encode(normalizedPassword)
-        );
-        user.setRole(normalizedRole);
+        user.setPassword(passwordEncoder.encode(normalizedPassword));
+        user.setRole(validatedRole.name());
 
         User saved = userRepository.save(user);
-
+        recordAudit(currentUser.getEmail(), "USER_CREATED", saved.getId(),
+                "Created user " + saved.getEmail() + " (" + saved.getRole() + ")");
         return UserDTO.fromEntity(saved);
     }
 
-    // --------------------------------------------------
-    // Login
-    // --------------------------------------------------
+    @Transactional(readOnly = true)
+    public UserDTO login(String identifier, String password, String role) {
+        String normalizedIdentifier = normalizeText(identifier);
+        String normalizedPassword = password == null ? "" : password;
+        UserRole requestedRole = UserRole.fromString(role);
 
-    public UserDTO login(
-            String identifier,
-            String password,
-            String role) {
-
-        String normalizedIdentifier =
-                identifier == null
-                        ? ""
-                        : identifier.trim();
-
-        String normalizedPassword =
-                password == null
-                        ? ""
-                        : password;
-
-        String normalizedRole =
-                role == null
-                        ? ""
-                        : role.trim().toUpperCase(Locale.ROOT);
-
-        if (normalizedIdentifier.isBlank()
-                || normalizedPassword.isBlank()
-                || normalizedRole.isBlank()) {
-
-            throw new IllegalArgumentException(
-                    "Username or email, password and role are required"
-            );
+        if (normalizedIdentifier.isBlank() || normalizedPassword.isBlank()) {
+            throw new IllegalArgumentException("Username or email, password and role are required");
         }
 
-        User user =
-                userRepository.findByNameOrEmail(
-                        normalizedIdentifier
-                ).orElseThrow(() ->
-                        new ResourceNotFoundException(
-                                "Invalid username/email or password"
-                        )
-                );
+        User user = userRepository.findByNameOrEmail(normalizedIdentifier)
+                .orElseThrow(() -> new ResourceNotFoundException("Invalid username/email or password"));
 
-        if (!passwordEncoder.matches(
-                normalizedPassword,
-                user.getPassword())) {
-
-            throw new ResourceNotFoundException(
-                    "Invalid username/email or password"
-            );
+        if (!passwordEncoder.matches(normalizedPassword, user.getPassword())) {
+            throw new ResourceNotFoundException("Invalid username/email or password");
         }
 
-        if (!user.getRole().equals(normalizedRole)) {
-            throw new ResourceNotFoundException(
-                    "Selected role does not match the account role"
-            );
+        if (UserRole.fromString(user.getRole()) != requestedRole) {
+            throw new ResourceNotFoundException("Selected role does not match the account role");
         }
 
         return UserDTO.fromEntity(user);
     }
 
-    // --------------------------------------------------
-    // Get all users
-    // --------------------------------------------------
-
+    @Transactional(readOnly = true)
     public List<UserDTO> getAllUsers() {
-
         return userRepository.findAll()
                 .stream()
                 .map(UserDTO::fromEntity)
-                .collect(Collectors.toList());
+                .toList();
     }
 
-    // --------------------------------------------------
-    // Get user by ID
-    // --------------------------------------------------
-
+    @Transactional(readOnly = true)
     public UserDTO getUserById(Long id) {
+        User currentUser = authenticatedUserProvider.getAuthenticatedUser();
 
-        User currentUser = getAuthenticatedUser();
-
-        boolean isAdmin =
-                currentUser.getRole().equals("ADMIN");
-
-        boolean isOwner =
-                currentUser.getId().equals(id);
+        boolean isAdmin = UserRole.fromString(currentUser.getRole()) == UserRole.ADMIN;
+        boolean isOwner = currentUser.getId().equals(id);
 
         if (!isAdmin && !isOwner) {
-            throw new AccessDeniedException(
-                    "You can only view your own account"
-            );
+            throw new AccessDeniedException("You can only view your own account");
         }
 
-        User user =
-                userRepository.findById(id)
-                        .orElseThrow(() ->
-                                new ResourceNotFoundException(
-                                        "User not found with id: " + id
-                                ));
+        User user = userRepository.findById(id)
+                .orElseThrow(() -> new ResourceNotFoundException("User not found with id: " + id));
 
         return UserDTO.fromEntity(user);
     }
 
-    // --------------------------------------------------
-    // Update user
-    // --------------------------------------------------
-
+    @Transactional
     public UserDTO updateUser(Long id, UserDTO dto) {
+        User currentUser = authenticatedUserProvider.getAuthenticatedUser();
 
-        User currentUser = getAuthenticatedUser();
-
-        boolean isAdmin =
-                currentUser.getRole().equals("ADMIN");
-
-        boolean isOwner =
-                currentUser.getId().equals(id);
+        boolean isAdmin = UserRole.fromString(currentUser.getRole()) == UserRole.ADMIN;
+        boolean isOwner = currentUser.getId().equals(id);
 
         if (!isAdmin && !isOwner) {
-            throw new AccessDeniedException(
-                    "You can only update your own account"
-            );
+            throw new AccessDeniedException("You can only update your own account");
         }
 
-        User existing =
-                userRepository.findById(id)
-                        .orElseThrow(() ->
-                                new ResourceNotFoundException(
-                                        "User not found with id: " + id
-                                ));
+        User existing = userRepository.findById(id)
+                .orElseThrow(() -> new ResourceNotFoundException("User not found with id: " + id));
 
-        String normalizedEmail =
-                dto.getEmail() == null
-                        ? ""
-                        : dto.getEmail().trim().toLowerCase(Locale.ROOT);
+        String normalizedEmail = normalizeEmail(dto.getEmail());
+        String normalizedName = normalizeText(dto.getName());
 
-        String normalizedName =
-                dto.getName() == null
-                        ? ""
-                        : dto.getName().trim();
-
-        if (normalizedName.isBlank()
-                || normalizedEmail.isBlank()) {
-
-            throw new IllegalArgumentException(
-                    "Name and email are required"
-            );
+        if (normalizedName.isBlank() || normalizedEmail.isBlank()) {
+            throw new IllegalArgumentException("Name and email are required");
         }
 
-        // Prevent duplicate email on update.
         userRepository.findByEmail(normalizedEmail)
                 .ifPresent(otherUser -> {
-
                     if (!otherUser.getId().equals(id)) {
-                        throw new IllegalArgumentException(
-                                "User with this email already exists"
-                        );
+                        throw new BusinessRuleException("DUPLICATE_EMAIL", "User with this email already exists");
                     }
                 });
 
@@ -313,117 +185,68 @@ public class UserService {
         existing.setEmail(normalizedEmail);
         existing.setPhone(dto.getPhone());
 
-        // Only admins can change roles.
-        if (isAdmin) {
-
-            String normalizedRole =
-                    dto.getRole() == null
-                            ? ""
-                            : dto.getRole()
-                                    .trim()
-                                    .toUpperCase(Locale.ROOT);
-
-            if (!normalizedRole.isBlank()) {
-                validateRole(normalizedRole);
-                existing.setRole(normalizedRole);
-            }
+        if (isAdmin && dto.getRole() != null && !dto.getRole().isBlank()) {
+            existing.setRole(UserRole.fromString(dto.getRole()).name());
         }
 
-        // Hash only when a new password is supplied.
-        if (dto.getPassword() != null
-                && !dto.getPassword().isBlank()) {
-
-            existing.setPassword(
-                    passwordEncoder.encode(dto.getPassword())
-            );
+        if (dto.getPassword() != null && !dto.getPassword().isBlank()) {
+            existing.setPassword(passwordEncoder.encode(dto.getPassword()));
         }
 
-        User updated =
-                userRepository.save(existing);
-
+        User updated = userRepository.save(existing);
+        recordAudit(currentUser.getEmail(), "USER_UPDATED", updated.getId(),
+                "Updated user " + updated.getEmail());
         return UserDTO.fromEntity(updated);
     }
 
-    // --------------------------------------------------
-    // Delete user
-    // --------------------------------------------------
-
+    @Transactional
     public void deleteUser(Long id) {
+        User currentUser = authenticatedUserProvider.getAuthenticatedUser();
 
-        User currentUser = getAuthenticatedUser();
-
-        if (!currentUser.getRole().equals("ADMIN")) {
-            throw new AccessDeniedException(
-                    "Only administrators can delete users"
-            );
+        if (UserRole.fromString(currentUser.getRole()) != UserRole.ADMIN) {
+            throw new AccessDeniedException("Only administrators can delete users");
         }
 
-        User user =
-                userRepository.findById(id)
-                        .orElseThrow(() ->
-                                new ResourceNotFoundException(
-                                        "User not found with id: " + id
-                                ));
+        if (currentUser.getId().equals(id)) {
+            throw new BusinessRuleException("SELF_DELETE_FORBIDDEN", "Administrators cannot delete their own account");
+        }
 
+        User user = userRepository.findById(id)
+                .orElseThrow(() -> new ResourceNotFoundException("User not found with id: " + id));
+
+        String email = user.getEmail();
         userRepository.delete(user);
+        recordAudit(currentUser.getEmail(), "USER_DELETED", id, "Deleted user " + email);
     }
 
-    // --------------------------------------------------
-    // Find ID by login identifier
-    // --------------------------------------------------
-
-    public Long findUserIdByIdentifier(
-            String identifier) {
-
-        return userRepository
-                .findIdByNameOrEmail(identifier.trim())
-                .orElseThrow(() ->
-                        new ResourceNotFoundException(
-                                "User not found"
-                        ));
+    @Transactional(readOnly = true)
+    public Long findUserIdByIdentifier(String identifier) {
+        return userRepository.findIdByNameOrEmail(normalizeText(identifier))
+                .orElseThrow(() -> new ResourceNotFoundException("User not found"));
     }
-
-    // --------------------------------------------------
-    // Get currently authenticated user
-    // --------------------------------------------------
 
     public User getAuthenticatedUser() {
-
-        Authentication authentication =
-                SecurityContextHolder
-                        .getContext()
-                        .getAuthentication();
-
-        if (authentication == null
-                || !authentication.isAuthenticated()) {
-
-            throw new AccessDeniedException(
-                    "User is not authenticated"
-            );
-        }
-
-        String email = authentication.getName();
-
-        return userRepository.findByEmail(email)
-                .orElseThrow(() ->
-                        new ResourceNotFoundException(
-                                "Authenticated user not found"
-                        ));
+        return authenticatedUserProvider.getAuthenticatedUser();
     }
 
-    // --------------------------------------------------
-    // Validate role
-    // --------------------------------------------------
+    @Transactional(readOnly = true)
+    public UserDTO getCurrentUser() {
+        return authenticatedUserProvider.findCurrentUser()
+                .map(UserDTO::fromEntity)
+                .orElse(null);
+    }
 
-    private void validateRole(String role) {
-
-        if (!role.equals("ADMIN")
-                && !role.equals("ORGANIZER")
-                && !role.equals("ATTENDEE")) {
-
-            throw new IllegalArgumentException(
-                    "Invalid user role"
-            );
+    private void recordAudit(String actor, String action, Long entityId, String details) {
+        if (auditLogDao != null) {
+            auditLogDao.record(actor, action, "USER", entityId, details);
         }
+    }
+
+    private String normalizeEmail(String email) {
+        return email == null ? "" : email.trim().toLowerCase(Locale.ROOT);
+    }
+
+    private String normalizeText(String value) {
+        return value == null ? "" : value.trim();
     }
 }

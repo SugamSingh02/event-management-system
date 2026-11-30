@@ -14,6 +14,7 @@ const roleMenu = document.getElementById('role-menu');
 const selectedRoleText = document.getElementById('selected-role-text');
 const roleBadge = document.getElementById('role-badge');
 const welcomeUser = document.getElementById('welcome-user');
+const profileButton = document.getElementById('profile-button');
 const logoutButton = document.getElementById('logout-button');
 const eventModal = document.getElementById('event-modal');
 const eventModalContent = document.getElementById('event-modal-content');
@@ -24,16 +25,102 @@ const eventEditForm = document.getElementById('event-edit-form');
 const attendeesModal = document.getElementById('attendees-modal');
 const attendeesModalContent = document.getElementById('attendees-modal-content');
 const attendeesModalClose = document.getElementById('attendees-modal-close');
+const profileModal = document.getElementById('profile-modal');
+const profileModalClose = document.getElementById('profile-modal-close');
+const profileForm = document.getElementById('profile-form');
+const confirmModal = document.getElementById('confirm-modal');
+const confirmModalTitle = document.getElementById('confirm-modal-title');
+const confirmModalMessage = document.getElementById('confirm-modal-message');
+const confirmModalAccept = document.getElementById('confirm-modal-accept');
 let editingEventId = null;
+let editingEventOriginalOrganizerId = null;
 
 const state = {
     currentUser: null,
     events: [],
     users: [],
-    registrations: []
+    registrations: [],
+    analytics: null,
+    auditLogs: [],
+    eventFilter: 'ALL',
+    eventSearchQuery: '',
+    eventPage: 0,
+    eventPageData: null
 };
 
 let selectedRole = 'ADMIN';
+
+function confirmAction({ title = 'Confirm Action', message = '', confirmLabel = 'Confirm' } = {}) {
+    if (!confirmModal || !confirmModalAccept) {
+        return Promise.resolve(window.confirm(message));
+    }
+
+    if (confirmModalTitle) confirmModalTitle.textContent = title;
+    if (confirmModalMessage) confirmModalMessage.textContent = message;
+    confirmModalAccept.textContent = confirmLabel;
+
+    confirmModal.classList.remove('hidden');
+    document.body.classList.add('modal-open');
+    confirmModalAccept.focus();
+
+    return new Promise(resolve => {
+        const cleanup = result => {
+            confirmModal.classList.add('hidden');
+            if (eventModal?.classList.contains('hidden')
+                    && attendeesModal?.classList.contains('hidden')
+                    && eventEditModal?.classList.contains('hidden')
+                    && profileModal?.classList.contains('hidden')) {
+                document.body.classList.remove('modal-open');
+            }
+            confirmModalAccept.removeEventListener('click', onAccept);
+            confirmModal.removeEventListener('click', onCancel);
+            document.removeEventListener('keydown', onKeydown);
+            resolve(result);
+        };
+
+        const onAccept = () => cleanup(true);
+        const onCancel = event => {
+            if (event.target.matches('[data-confirm-cancel]')) {
+                cleanup(false);
+            }
+        };
+        const onKeydown = event => {
+            if (event.key === 'Escape') {
+                cleanup(false);
+            }
+        };
+
+        confirmModalAccept.addEventListener('click', onAccept);
+        confirmModal.addEventListener('click', onCancel);
+        document.addEventListener('keydown', onKeydown);
+    });
+}
+
+function showToast(message, type = 'info') {
+    const region = document.getElementById('toast-region');
+    if (!region) {
+        console[type === 'error' ? 'error' : 'log'](message);
+        return;
+    }
+
+    const toast = document.createElement('div');
+    toast.className = `toast-item ${type}`;
+    toast.innerHTML = `
+        <span class="toast-badge" aria-hidden="true"></span>
+        <span style="flex:1">${escapeHtml(message)}</span>
+        <button type="button" class="toast-close" aria-label="Dismiss notification">×</button>
+    `;
+
+    const dismiss = () => {
+        if (toast.parentNode) {
+            toast.remove();
+        }
+    };
+
+    toast.querySelector('.toast-close')?.addEventListener('click', dismiss);
+    region.appendChild(toast);
+    setTimeout(dismiss, 4500);
+}
 
 const formatDate = (value) => {
     if (!value) {
@@ -360,12 +447,16 @@ function generateRegistrationMarkup(registrations) {
         const title = registeredEvent?.title || `Event #${reg.eventId}`;
         const location = registeredEvent?.location || 'N/A';
         const eventDate = registeredEvent?.eventDate || null;
+        const isConfirmed = String(reg.status || '').toUpperCase() === 'CONFIRMED';
 
         return `
         <article class="item-card registration-card searchable-card" data-event-id="${escapeHtml(reg.eventId)}" tabindex="0" role="button" aria-label="View details for ${escapeHtml(title)}">
             <div class="item-card-heading">
                 <h4><span class="item-kicker">REG</span>${escapeHtml(title)}</h4>
-                ${statusPill(reg.status)}
+                <div class="item-card-actions">
+                    ${statusPill(reg.status)}
+                    ${isConfirmed ? `<button type="button" class="action-btn btn-danger-soft" data-cancel-registration-id="${Number(reg.id)}">Cancel</button>` : ''}
+                </div>
             </div>
             <div class="item-grid">
                 <div class="meta"><strong>Registration ID</strong><span>#${escapeHtml(reg.id)}</span></div>
@@ -380,6 +471,38 @@ function generateRegistrationMarkup(registrations) {
         </article>
         `;
     }).join('');
+}
+
+function renderAnalyticsStrip() {
+    const analytics = state.analytics;
+    if (!analytics) {
+        return '';
+    }
+
+    const occupancyRate = Number(analytics.overallOccupancyRate || 0).toFixed(1);
+    return `
+        <div class="analytics-metrics-strip">
+            <div class="analytics-mini-card">
+                <span>Total Capacity</span>
+                <strong>${escapeHtml(analytics.totalCapacity)}</strong>
+            </div>
+            <div class="analytics-mini-card">
+                <span>Confirmed (JDBC)</span>
+                <strong>${escapeHtml(analytics.totalConfirmedRegistrations)}</strong>
+            </div>
+            <div class="analytics-mini-card">
+                <span>Cancelled (JDBC)</span>
+                <strong>${escapeHtml(analytics.totalCancelledRegistrations)}</strong>
+            </div>
+            <div class="analytics-mini-card">
+                <span>Overall Occupancy</span>
+                <strong>${occupancyRate}%</strong>
+                <div class="occupancy-bar-wrap">
+                    <div class="occupancy-bar-fill" style="width:${Math.min(100, Math.max(0, Number(occupancyRate)))}%"></div>
+                </div>
+            </div>
+        </div>
+    `;
 }
 
 function generateAttendanceOverviewMarkup(events, registrations) {
@@ -506,9 +629,13 @@ function buildAdminDashboard() {
 
             <section class="panel section-anchor" id="registrations-section">
                 <div class="panel-header">
-                    <div><h3>Registration & Attendance</h3><p class="panel-subtitle">See who is registered at each event, including attendee names and emails.</p></div>
-                    <span class="panel-chip">${confirmedTotal} CONFIRMED</span>
+                    <div><h3>Registration & Attendance</h3><p class="panel-subtitle">Live JDBC occupancy metrics and attendee lists across every event.</p></div>
+                    <div class="item-card-actions">
+                        <span class="panel-chip">${confirmedTotal} CONFIRMED</span>
+                        <button type="button" class="action-btn" data-export-servlet-csv>Export CSV ↗</button>
+                    </div>
                 </div>
+                ${renderAnalyticsStrip()}
                 <div class="attendance-overview">${generateAttendanceOverviewMarkup(state.events, state.registrations)}</div>
             </section>
         </div>
@@ -523,7 +650,7 @@ function buildOrganizerDashboard() {
     const myEvents = state.events.filter(
         event => Number(event.organizerId) === Number(state.currentUser?.id)
     );
-    const recentMyEvents = latestById(myEvents, 8);
+    const recentMyEvents = [...myEvents].sort((a, b) => Number(b.id || 0) - Number(a.id || 0));
     const myEventIds = new Set(myEvents.map(event => Number(event.id)));
     const myRegistrations = state.registrations.filter(
         reg => myEventIds.has(Number(reg.eventId))
@@ -570,7 +697,7 @@ function buildOrganizerDashboard() {
                 <section class="panel">
                     <div class="panel-header">
                         <div><h3>My Events</h3><p class="panel-subtitle">Edit your events or open attendee details in a separate glass window.</p></div>
-                        <span class="panel-chip">${recentMyEvents.length} SHOWN</span>
+                        <span class="panel-chip">${recentMyEvents.length} TOTAL</span>
                     </div>
                     <div class="card-list">${generateEventMarkup(recentMyEvents, { showManage: true, showRegistrationCount: true })}</div>
                 </section>
@@ -578,9 +705,13 @@ function buildOrganizerDashboard() {
 
             <section class="panel section-anchor" id="registrations-section">
                 <div class="panel-header">
-                    <div><h3>Registration & Attendance</h3><p class="panel-subtitle">See how many students registered for each of your events; open an event to view their details.</p></div>
-                    <span class="panel-chip">${confirmedTotal} CONFIRMED</span>
+                    <div><h3>Registration & Attendance</h3><p class="panel-subtitle">Live JDBC occupancy metrics and attendee lists for your events.</p></div>
+                    <div class="item-card-actions">
+                        <span class="panel-chip">${confirmedTotal} CONFIRMED</span>
+                        <button type="button" class="action-btn" data-export-servlet-csv>Export CSV ↗</button>
+                    </div>
                 </div>
+                ${renderAnalyticsStrip()}
                 <div class="attendance-overview">${generateAttendanceOverviewMarkup(myEvents, state.registrations)}</div>
             </section>
         </div>
@@ -599,39 +730,48 @@ function buildAttendeeDashboard() {
         .filter(reg => String(reg.status).toUpperCase() === 'CONFIRMED')
         .map(reg => reg.eventId);
 
-    const availableEvents = [...state.events]
+    const openEvents = [...state.events]
         .filter(event => !registeredEventIds.includes(Number(event.id)))
-        .sort((a, b) => Number(b.id || 0) - Number(a.id || 0))
-        .slice(0, 8);
+        .sort((a, b) => Number(b.id || 0) - Number(a.id || 0));
+
+    const filteredEvents = state.eventFilter === 'AVAILABLE'
+        ? openEvents.filter(event => Number(event.availableSeats) > 0)
+        : openEvents;
 
     return `
         <div class="dashboard-grid">
-            ${dashboardHero('Find your next event', 'Explore the latest events, open any event for full details, and register without leaving the dashboard.')}
+            ${dashboardHero('Find your next event', 'Explore upcoming events, filter by seat availability, and manage your registrations from one place.')}
 
             <section class="summary-grid">
                 <article class="summary-card summary-card-clickable" data-summary-target="events-section" tabindex="0" role="button">
-                    <span>Available Events</span><strong>${availableEvents.length}</strong><small>Open events you can join</small>
+                    <span>Available Events</span><strong>${openEvents.length}</strong><small>Open events you can join</small>
                 </article>
                 <article class="summary-card summary-card-clickable" data-summary-target="registrations-section" tabindex="0" role="button">
                     <span>My Registered Events</span><strong>${myRegistrations.filter(reg => String(reg.status).toUpperCase() === 'CONFIRMED').length}</strong><small>Your confirmed registrations</small>
                 </article>
-                <article class="summary-card"><span>Available Seats</span><strong>${availableEvents.reduce((sum, event) => sum + Math.max(0, Number(event.availableSeats) || 0), 0)}</strong><small>Across available events</small></article>
+                <article class="summary-card"><span>Available Seats</span><strong>${openEvents.reduce((sum, event) => sum + Math.max(0, Number(event.availableSeats) || 0), 0)}</strong><small>Across available events</small></article>
             </section>
 
             <section class="panel section-anchor" id="events-section">
                 <div class="panel-header">
                     <div><h3>Available Events</h3><p class="panel-subtitle">Newest events first. Click an event to open its details.</p></div>
-                    <span class="panel-chip">${availableEvents.length} AVAILABLE</span>
+                    <span class="panel-chip">${filteredEvents.length} SHOWN</span>
                 </div>
-                <div class="card-list">${generateEventMarkup(availableEvents, { showRegister: true, registeredEventIds })}</div>
+                <div class="panel-toolbar">
+                    <div class="filter-pills" role="group" aria-label="Filter events">
+                        <button type="button" class="filter-pill ${state.eventFilter === 'ALL' ? 'active' : ''}" data-event-filter="ALL">All Open Events (${openEvents.length})</button>
+                        <button type="button" class="filter-pill ${state.eventFilter === 'AVAILABLE' ? 'active' : ''}" data-event-filter="AVAILABLE">Seats Available</button>
+                    </div>
+                </div>
+                <div class="card-list">${generateEventMarkup(filteredEvents, { showRegister: true, registeredEventIds })}</div>
             </section>
 
             <section class="panel section-anchor" id="registrations-section">
                 <div class="panel-header">
-                    <div><h3>My Registered Events</h3><p class="panel-subtitle">Open a registered event to review its details.</p></div>
+                    <div><h3>My Registered Events</h3><p class="panel-subtitle">Review event details or cancel a confirmed registration to free your seat.</p></div>
                     <span class="panel-chip">${myRegistrations.length} RECORDS</span>
                 </div>
-                <div class="card-list">${generateRegistrationMarkup(latestById(myRegistrations, 10))}</div>
+                <div class="card-list">${generateRegistrationMarkup([...myRegistrations].sort((a, b) => Number(b.id || 0) - Number(a.id || 0)))}</div>
             </section>
         </div>
     `;
@@ -646,6 +786,7 @@ async function refreshData() {
         state.events = [];
         state.users = [];
         state.registrations = [];
+        state.analytics = null;
 
         return;
     }
@@ -670,6 +811,18 @@ async function refreshData() {
             )
         ];
 
+        const includesAnalytics = role === 'ADMIN' || role === 'ORGANIZER';
+        if (includesAnalytics) {
+            requests.push(
+                fetch(
+                    '/api/analytics/summary',
+                    {
+                        credentials: 'same-origin'
+                    }
+                )
+            );
+        }
+
         if (role === 'ADMIN') {
             requests.push(
                 fetch(
@@ -686,7 +839,8 @@ async function refreshData() {
 
         const eventsRes = responses[0];
         const registrationsRes = responses[1];
-        const usersRes = responses[2];
+        const analyticsRes = includesAnalytics ? responses[2] : null;
+        const usersRes = role === 'ADMIN' ? responses[3] : null;
 
         if (!eventsRes.ok) {
             throw new Error(
@@ -725,6 +879,12 @@ async function refreshData() {
 
         state.registrations =
             await registrationsRes.json();
+
+        if (analyticsRes && analyticsRes.ok) {
+            state.analytics = await analyticsRes.json();
+        } else {
+            state.analytics = null;
+        }
 
         if (role === 'ADMIN' && usersRes) {
 
@@ -1076,16 +1236,25 @@ async function handleFormSubmit(event) {
         }
 
         form.reset();
+        showToast(
+            form.id.includes('user-form')
+                ? 'User created successfully.'
+                : form.id.includes('event-form')
+                    ? 'Event created successfully.'
+                    : 'Registration saved successfully.',
+            'success'
+        );
 
         await refreshData();
 
     } catch (error) {
 
-        alert(
+        showToast(
             `Operation failed: ${
                 error.message ||
                 'Unknown error'
-            }`
+            }`,
+            'error'
         );
     }
 }
@@ -1263,7 +1432,7 @@ function applyDateTimePicker() {
     if (!field || !value) return;
 
     if (value <= new Date()) {
-        alert('Please choose a future date and time.');
+        showToast('Please choose a future date and time.', 'error');
         return;
     }
 
@@ -1353,10 +1522,11 @@ async function handleEditEventSubmit(event) {
 
         const updatedEvent = await response.json();
         closeEditEventModal();
+        showToast('Event updated successfully.', 'success');
         await refreshData();
         openEventModal(Number(updatedEvent.id));
     } catch (error) {
-        alert(`Unable to update event: ${error.message || 'Unknown error'}`);
+        showToast(`Unable to update event: ${error.message || 'Unknown error'}`, 'error');
     } finally {
         if (submitButton) {
             submitButton.disabled = false;
@@ -1392,7 +1562,13 @@ function openEventModal(eventId) {
     let actionMarkup = '';
     if (isAttendee) {
         if (isConfirmed) {
-            actionMarkup = `<div class="modal-registration-state">${statusPill('CONFIRMED')}<span>You are registered for this event.</span></div>`;
+            actionMarkup = `
+                <div class="modal-registration-state">
+                    ${statusPill('CONFIRMED')}
+                    <span>You are registered for this event.</span>
+                    <button type="button" class="action-btn btn-danger-soft" data-modal-cancel-registration-id="${Number(myRegistration.id)}" data-modal-event-id="${Number(targetEvent.id)}">Cancel Registration</button>
+                </div>
+            `;
         } else if (soldOut) {
             actionMarkup = '<button type="button" class="action-btn modal-action-btn" disabled>Event Full</button>';
         } else {
@@ -1662,9 +1838,70 @@ logoutButton.addEventListener(
     handleLogout
 );
 
+async function cancelRegistrationById(registrationId, reopenEventId = null) {
+    const confirmed = window.confirm('Cancel this registration and release your seat?');
+    if (!confirmed) {
+        return false;
+    }
+
+    const response = await csrfFetch(
+        `/api/registrations/${registrationId}`,
+        { method: 'DELETE' }
+    );
+
+    if (!response.ok) {
+        throw new Error(await getResponseMessage(response));
+    }
+
+    showToast('Registration cancelled and seat released.', 'success');
+    await refreshData();
+    if (reopenEventId) {
+        openEventModal(reopenEventId);
+    }
+    return true;
+}
+
 dashboardContent.addEventListener(
     'click',
     async event => {
+        const exportBtn = event.target.closest('[data-export-servlet-csv]');
+        if (exportBtn && state.currentUser) {
+            event.stopPropagation();
+            window.location.href = '/servlets/event-report?format=csv';
+            showToast('Downloading live JDBC CSV report from Servlet…', 'info');
+            return;
+        }
+
+        const filterPill = event.target.closest('[data-event-filter]');
+        if (filterPill && state.currentUser) {
+            state.eventFilter = filterPill.dataset.eventFilter || 'ALL';
+            renderDashboard();
+            return;
+        }
+
+        const cancelRegButton = event.target.closest('[data-cancel-registration-id]');
+        if (cancelRegButton && state.currentUser) {
+            event.stopPropagation();
+            const regId = Number(cancelRegButton.dataset.cancelRegistrationId);
+            if (!Number.isInteger(regId) || regId < 1) {
+                return;
+            }
+            cancelRegButton.disabled = true;
+            cancelRegButton.textContent = 'Cancelling…';
+            try {
+                const cancelled = await cancelRegistrationById(regId);
+                if (!cancelled) {
+                    cancelRegButton.disabled = false;
+                    cancelRegButton.textContent = 'Cancel';
+                }
+            } catch (error) {
+                cancelRegButton.disabled = false;
+                cancelRegButton.textContent = 'Cancel';
+                showToast(`Unable to cancel registration: ${error.message || 'Unknown error'}`, 'error');
+            }
+            return;
+        }
+
         const attendeeButton = event.target.closest('[data-view-attendees-event-id]');
         if (attendeeButton && state.currentUser) {
             event.stopPropagation();
@@ -1705,11 +1942,12 @@ dashboardContent.addEventListener(
 
                 closeEventModal();
                 closeAttendeesModal();
+                showToast('Event deleted.', 'success');
                 await refreshData();
             } catch (error) {
                 deleteButton.disabled = false;
                 deleteButton.textContent = 'Delete';
-                alert(`Unable to delete event: ${error.message || 'Unknown error'}`);
+                showToast(`Unable to delete event: ${error.message || 'Unknown error'}`, 'error');
             }
 
             return;
@@ -1756,14 +1994,16 @@ dashboardContent.addEventListener(
                 }
 
                 closeEventModal();
+                showToast('Registration confirmed.', 'success');
                 await refreshData();
                 openEventModal(eventId);
 
             } catch (error) {
                 registerButton.disabled = false;
                 registerButton.textContent = 'Register for Event ↗';
-                alert(
-                    `Registration failed: ${error.message || 'Unknown error'}`
+                showToast(
+                    `Registration failed: ${error.message || 'Unknown error'}`,
+                    'error'
                 );
             }
 
@@ -1844,6 +2084,29 @@ eventModal?.addEventListener('click', async event => {
         return;
     }
 
+    const cancelModalButton = event.target.closest('[data-modal-cancel-registration-id]');
+    if (cancelModalButton && state.currentUser) {
+        const regId = Number(cancelModalButton.dataset.modalCancelRegistrationId);
+        const eventId = Number(cancelModalButton.dataset.modalEventId);
+        if (!Number.isInteger(regId) || regId < 1) {
+            return;
+        }
+        cancelModalButton.disabled = true;
+        cancelModalButton.textContent = 'Cancelling…';
+        try {
+            const cancelled = await cancelRegistrationById(regId, eventId);
+            if (!cancelled) {
+                cancelModalButton.disabled = false;
+                cancelModalButton.textContent = 'Cancel Registration';
+            }
+        } catch (error) {
+            cancelModalButton.disabled = false;
+            cancelModalButton.textContent = 'Cancel Registration';
+            showToast(`Unable to cancel registration: ${error.message || 'Unknown error'}`, 'error');
+        }
+        return;
+    }
+
     const registerButton = event.target.closest('[data-modal-register-event-id]');
     if (!registerButton || !state.currentUser) {
         return;
@@ -1873,12 +2136,13 @@ eventModal?.addEventListener('click', async event => {
             throw new Error(await getResponseMessage(response));
         }
 
+        showToast('Registration confirmed.', 'success');
         await refreshData();
         openEventModal(eventId);
     } catch (error) {
         registerButton.disabled = false;
         registerButton.textContent = 'Register for Event ↗';
-        alert(`Registration failed: ${error.message || 'Unknown error'}`);
+        showToast(`Registration failed: ${error.message || 'Unknown error'}`, 'error');
     }
 });
 
@@ -1992,46 +2256,50 @@ setSelectedRole(selectedRole);
 toggleAuthMode('login');
 
 /*
- * Obtain an initial CSRF token so the first
- * POST request can be protected.
+ * Initialize application session and CSRF protection
  */
-getCsrfToken()
-    .catch(error => {
+async function initializeApp() {
+    try {
+        await getCsrfToken();
+    } catch (error) {
         console.error(
             'Failed to initialize CSRF protection:',
             error
         );
-    });
+    }
 
-const savedUser =
-    localStorage.getItem(
-        'event-management-user'
-    );
-
-if (savedUser) {
-
-    try {
-
-        state.currentUser =
-            JSON.parse(savedUser);
-
-        refreshData();
-
-    } catch (error) {
-
-        console.error(
-            'Invalid saved user:',
-            error
-        );
-
-        localStorage.removeItem(
+    const savedUser =
+        localStorage.getItem(
             'event-management-user'
         );
 
+    if (!savedUser) {
         showAuthView();
+        return;
     }
 
-} else {
+    try {
+        const authCheck = await fetch('/api/users/me', {
+            credentials: 'same-origin'
+        });
 
+        if (authCheck.ok) {
+            const user = await authCheck.json();
+            state.currentUser = user;
+            localStorage.setItem(
+                'event-management-user',
+                JSON.stringify(user)
+            );
+            await refreshData();
+            return;
+        }
+    } catch (error) {
+        console.warn('Session verification error:', error);
+    }
+
+    state.currentUser = null;
+    localStorage.removeItem('event-management-user');
     showAuthView();
 }
+
+initializeApp();

@@ -7,6 +7,8 @@ import org.springframework.http.HttpMethod;
 import org.springframework.security.authentication.AuthenticationManager;
 import org.springframework.security.authentication.dao.DaoAuthenticationProvider;
 import org.springframework.security.authentication.ProviderManager;
+import org.springframework.security.config.Customizer;
+import org.springframework.security.config.annotation.method.configuration.EnableMethodSecurity;
 import org.springframework.security.config.annotation.web.builders.HttpSecurity;
 import org.springframework.security.config.annotation.web.configuration.EnableWebSecurity;
 import org.springframework.security.crypto.bcrypt.BCryptPasswordEncoder;
@@ -19,6 +21,7 @@ import org.springframework.security.web.csrf.CsrfTokenRequestAttributeHandler;
 
 @Configuration
 @EnableWebSecurity
+@EnableMethodSecurity
 public class SecurityConfig {
 
     private final CustomUserDetailsService customUserDetailsService;
@@ -64,6 +67,7 @@ public class SecurityConfig {
                 new CsrfTokenRequestAttributeHandler();
 
         http
+                .cors(Customizer.withDefaults())
                 .csrf(csrf -> csrf
                         .csrfTokenRepository(csrfTokenRepository)
                         .csrfTokenRequestHandler(csrfRequestHandler)
@@ -76,19 +80,37 @@ public class SecurityConfig {
                                 "/index.html",
                                 "/styles.css",
                                 "/app.js",
-                                "/csrf"
+                                "/csrf",
+                                "/favicon.ico",
+                                "/api/health",
+                                "/api/docs/**"
                         ).permitAll()
 
                         .requestMatchers(
                                 "/api/users/login",
-                                "/api/users/register"
+                                "/api/users/register",
+                                "/api/users/me"
                         ).permitAll()
 
                         .requestMatchers(
                                 HttpMethod.GET,
                                 "/api/events",
+                                "/api/events/search",
                                 "/api/events/{id}"
                         ).permitAll()
+
+                        .requestMatchers(
+                                HttpMethod.PUT,
+                                "/api/analytics/events/*/organizer"
+                        ).hasRole("ADMIN")
+
+                        .requestMatchers(
+                                "/api/analytics/**",
+                                "/servlets/event-report"
+                        ).hasAnyRole(
+                                "ADMIN",
+                                "ORGANIZER"
+                        )
 
                         .requestMatchers(
                                 "/api/events/**"

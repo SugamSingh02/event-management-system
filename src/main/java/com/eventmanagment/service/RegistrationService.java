@@ -1,16 +1,18 @@
 package com.eventmanagment.service;
 
+import com.eventmanagment.dao.AuditLogDao;
 import com.eventmanagment.dto.RegistrationDTO;
 import com.eventmanagment.entity.Event;
 import com.eventmanagment.entity.Registration;
 import com.eventmanagment.entity.User;
+import com.eventmanagment.exception.BusinessRuleException;
 import com.eventmanagment.exception.ResourceNotFoundException;
+import com.eventmanagment.model.RegistrationStatus;
+import com.eventmanagment.model.UserRole;
 import com.eventmanagment.repository.EventRepository;
 import com.eventmanagment.repository.RegistrationRepository;
-import com.eventmanagment.repository.UserRepository;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.security.access.AccessDeniedException;
-import org.springframework.security.core.Authentication;
-import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -21,313 +23,179 @@ public class RegistrationService {
 
     private final RegistrationRepository registrationRepository;
     private final EventRepository eventRepository;
-    private final UserRepository userRepository;
+    private final AuthenticatedUserProvider authenticatedUserProvider;
+    private final AuditLogDao auditLogDao;
+
+    @Autowired
+    public RegistrationService(
+            RegistrationRepository registrationRepository,
+            EventRepository eventRepository,
+            AuthenticatedUserProvider authenticatedUserProvider,
+            AuditLogDao auditLogDao) {
+        this.registrationRepository = registrationRepository;
+        this.eventRepository = eventRepository;
+        this.authenticatedUserProvider = authenticatedUserProvider;
+        this.auditLogDao = auditLogDao;
+    }
 
     public RegistrationService(
             RegistrationRepository registrationRepository,
             EventRepository eventRepository,
-            UserRepository userRepository) {
-
-        this.registrationRepository = registrationRepository;
-        this.eventRepository = eventRepository;
-        this.userRepository = userRepository;
+            AuthenticatedUserProvider authenticatedUserProvider) {
+        this(registrationRepository, eventRepository, authenticatedUserProvider, null);
     }
-
-    // --------------------------------------------------
-    // Create / Re-activate registration
-    // --------------------------------------------------
 
     @Transactional
     public RegistrationDTO createRegistration(RegistrationDTO dto) {
+        User currentUser = authenticatedUserProvider.getAuthenticatedUser();
 
-        User currentUser = getAuthenticatedUser();
-
-        if (!currentUser.getRole().equals("ATTENDEE")) {
-            throw new AccessDeniedException(
-                    "Only attendees can register for events"
-            );
+        if (UserRole.fromString(currentUser.getRole()) != UserRole.ATTENDEE) {
+            throw new AccessDeniedException("Only attendees can register for events");
         }
 
-        Event event =
-                eventRepository.findByIdForUpdate(dto.getEventId())
-                        .orElseThrow(() ->
-                                new ResourceNotFoundException(
-                                        "Event not found with id: "
-                                                + dto.getEventId()
-                                ));
+        Event event = eventRepository.findByIdForUpdate(dto.getEventId())
+                .orElseThrow(() -> new ResourceNotFoundException("Event not found with id: " + dto.getEventId()));
 
-        Long userId = currentUser.getId();
+        Registration existing = registrationRepository
+                .findByEventIdAndUserId(event.getId(), currentUser.getId())
+                .orElse(null);
 
-        Registration existing =
-                registrationRepository
-                        .findByEventIdAndUserId(
-                                event.getId(),
-                                userId
-                        )
-                        .orElse(null);
-
-        // Already confirmed means duplicate registration.
-        if (existing != null
-                && "CONFIRMED".equals(existing.getStatus())) {
-
-            throw new IllegalArgumentException(
+        if (existing != null && RegistrationStatus.fromString(existing.getStatus()).isConfirmed()) {
+            throw new BusinessRuleException(
+                    "DUPLICATE_REGISTRATION",
                     "User is already registered for this event"
             );
         }
 
-        // No seat is available for a new or re-activated registration.
         if (event.getAvailableSeats() <= 0) {
-            throw new IllegalStateException(
+            throw new BusinessRuleException(
+                    "EVENT_FULL",
                     "No available seats left for this event"
             );
         }
 
         Registration registration;
-
-        if (existing != null
-                && "CANCELLED".equals(existing.getStatus())) {
-
-            // Re-activate the cancelled registration.
+        if (existing != null && RegistrationStatus.fromString(existing.getStatus()).isCancelled()) {
             registration = existing;
-            registration.setStatus("CONFIRMED");
-
+            registration.setStatus(RegistrationStatus.CONFIRMED.name());
         } else {
-
-            // Create a new registration.
-            registration =
-                    new Registration(
-                            event,
-                            currentUser,
-                            "CONFIRMED"
-                    );
+            registration = new Registration(event, currentUser, RegistrationStatus.CONFIRMED.name());
         }
 
-        Registration saved =
-                registrationRepository.save(registration);
-
-        event.setAvailableSeats(
-                event.getAvailableSeats() - 1
-        );
-
+        Registration saved = registrationRepository.save(registration);
+        event.setAvailableSeats(event.getAvailableSeats() - 1);
         eventRepository.save(event);
+
+        recordAudit(currentUser.getEmail(), "REGISTRATION_CONFIRMED", saved.getId(),
+                "Confirmed registration for event #" + event.getId());
 
         return RegistrationDTO.fromEntity(saved);
     }
 
-    // --------------------------------------------------
-    // Get all registrations
-    // --------------------------------------------------
-
     @Transactional(readOnly = true)
     public List<RegistrationDTO> getAllRegistrations() {
+        User currentUser = authenticatedUserProvider.getAuthenticatedUser();
+        UserRole role = UserRole.fromString(currentUser.getRole());
 
-        User currentUser = getAuthenticatedUser();
-
-        List<Registration> registrations;
-
-        if (currentUser.getRole().equals("ADMIN")) {
-
-            registrations = registrationRepository.findAll();
-
-        } else if (currentUser.getRole().equals("ORGANIZER")) {
-
-            registrations =
-                    registrationRepository.findByEventOrganizerId(
-                            currentUser.getId()
-                    );
-
-        } else {
-
-            registrations =
-                    registrationRepository.findByUserId(
-                            currentUser.getId()
-                    );
-        }
+        List<Registration> registrations = switch (role) {
+            case ADMIN -> registrationRepository.findAll();
+            case ORGANIZER -> registrationRepository.findByEventOrganizerId(currentUser.getId());
+            case ATTENDEE -> registrationRepository.findByUserId(currentUser.getId());
+        };
 
         return registrations.stream()
                 .map(RegistrationDTO::fromEntity)
                 .toList();
     }
 
-    // --------------------------------------------------
-    // Get registrations by event
-    // --------------------------------------------------
-
     @Transactional(readOnly = true)
-    public List<RegistrationDTO> getRegistrationsByEventId(
-            Long eventId) {
+    public List<RegistrationDTO> getRegistrationsByEventId(Long eventId) {
+        User currentUser = authenticatedUserProvider.getAuthenticatedUser();
+        UserRole role = UserRole.fromString(currentUser.getRole());
 
-        User currentUser = getAuthenticatedUser();
+        Event event = eventRepository.findById(eventId)
+                .orElseThrow(() -> new ResourceNotFoundException("Event not found with id: " + eventId));
 
-        Event event =
-                eventRepository.findById(eventId)
-                        .orElseThrow(() ->
-                                new ResourceNotFoundException(
-                                        "Event not found with id: " + eventId
-                                ));
-
-        if (currentUser.getRole().equals("ADMIN")) {
-
-            // Admin can view any event registrations.
-
-        } else if (currentUser.getRole().equals("ORGANIZER")) {
-
-            if (event.getOrganizer() == null
-                    || !event.getOrganizer()
-                            .getId()
-                            .equals(currentUser.getId())) {
-
-                throw new AccessDeniedException(
-                        "You can only view registrations for your own events"
-                );
+        switch (role) {
+            case ADMIN -> { /* Admin can view registrations for any event */ }
+            case ORGANIZER -> {
+                if (event.getOrganizer() == null
+                        || !event.getOrganizer().getId().equals(currentUser.getId())) {
+                    throw new AccessDeniedException("You can only view registrations for your own events");
+                }
             }
-
-        } else {
-
-            throw new AccessDeniedException(
-                    "Attendees cannot view all registrations for an event"
-            );
+            case ATTENDEE -> throw new AccessDeniedException("Attendees cannot view all registrations for an event");
         }
 
-        return registrationRepository
-                .findByEventId(eventId)
+        return registrationRepository.findByEventId(eventId)
                 .stream()
                 .map(RegistrationDTO::fromEntity)
                 .toList();
     }
-
-    // --------------------------------------------------
-    // Get registrations by user
-    // --------------------------------------------------
 
     @Transactional(readOnly = true)
-    public List<RegistrationDTO> getRegistrationsByUserId(
-            Long userId) {
+    public List<RegistrationDTO> getRegistrationsByUserId(Long userId) {
+        User currentUser = authenticatedUserProvider.getAuthenticatedUser();
+        UserRole role = UserRole.fromString(currentUser.getRole());
 
-        User currentUser = getAuthenticatedUser();
-
-        if (currentUser.getRole().equals("ADMIN")) {
-
-            // Admin can view any user's registrations.
-
-        } else if (!currentUser.getId().equals(userId)) {
-
-            throw new AccessDeniedException(
-                    "You can only view your own registrations"
-            );
+        if (role != UserRole.ADMIN && !currentUser.getId().equals(userId)) {
+            throw new AccessDeniedException("You can only view your own registrations");
         }
 
-        return registrationRepository
-                .findByUserId(userId)
+        return registrationRepository.findByUserId(userId)
                 .stream()
                 .map(RegistrationDTO::fromEntity)
                 .toList();
     }
-
-    // --------------------------------------------------
-    // Cancel registration
-    // --------------------------------------------------
 
     @Transactional
     public void cancelRegistration(Long id) {
+        User currentUser = authenticatedUserProvider.getAuthenticatedUser();
+        UserRole role = UserRole.fromString(currentUser.getRole());
 
-        User currentUser = getAuthenticatedUser();
-
-        Registration registration =
-                registrationRepository.findById(id)
-                        .orElseThrow(() ->
-                                new ResourceNotFoundException(
-                                        "Registration not found with id: " + id
-                                ));
+        Registration registration = registrationRepository.findById(id)
+                .orElseThrow(() -> new ResourceNotFoundException("Registration not found with id: " + id));
 
         Event registrationEvent = registration.getEvent();
-
         Event event = null;
-
         if (registrationEvent != null) {
-
             Long eventId = registrationEvent.getId();
-
-            event =
-                    eventRepository.findByIdForUpdate(eventId)
-                            .orElseThrow(() ->
-                                    new ResourceNotFoundException(
-                                            "Event not found with id: "
-                                                    + eventId
-                                    ));
+            event = eventRepository.findByIdForUpdate(eventId)
+                    .orElseThrow(() -> new ResourceNotFoundException("Event not found with id: " + eventId));
         }
 
-        boolean isAdmin =
-                currentUser.getRole().equals("ADMIN");
-
-        boolean isOrganizer =
-                currentUser.getRole().equals("ORGANIZER")
-                        && event != null
-                        && event.getOrganizer() != null
-                        && event.getOrganizer()
-                                .getId()
-                                .equals(currentUser.getId());
-
-        boolean isOwner =
-                registration.getUser() != null
-                        && registration.getUser()
-                                .getId()
-                                .equals(currentUser.getId());
+        boolean isAdmin = role == UserRole.ADMIN;
+        boolean isOrganizer = role == UserRole.ORGANIZER
+                && event != null
+                && event.getOrganizer() != null
+                && event.getOrganizer().getId().equals(currentUser.getId());
+        boolean isOwner = registration.getUser() != null
+                && registration.getUser().getId().equals(currentUser.getId());
 
         if (!isAdmin && !isOrganizer && !isOwner) {
-            throw new AccessDeniedException(
-                    "You do not have permission to cancel this registration"
-            );
+            throw new AccessDeniedException("You do not have permission to cancel this registration");
         }
 
-        if ("CANCELLED".equals(registration.getStatus())) {
-            throw new IllegalStateException(
-                    "Registration is already cancelled"
-            );
+        RegistrationStatus currentStatus = RegistrationStatus.fromString(registration.getStatus());
+        if (currentStatus.isCancelled()) {
+            throw new BusinessRuleException("ALREADY_CANCELLED", "Registration is already cancelled");
         }
 
-        // Restore the seat only when cancelling a confirmed registration.
-        if (event != null
-                && "CONFIRMED".equals(registration.getStatus())) {
-
-            event.setAvailableSeats(
-                    event.getAvailableSeats() + 1
-            );
-
+        if (event != null && currentStatus.isConfirmed()) {
+            event.setAvailableSeats(event.getAvailableSeats() + 1);
             eventRepository.save(event);
         }
 
-        // Keep the registration record for history.
-        registration.setStatus("CANCELLED");
-
+        registration.setStatus(RegistrationStatus.CANCELLED.name());
         registrationRepository.save(registration);
+
+        recordAudit(currentUser.getEmail(), "REGISTRATION_CANCELLED", id,
+                "Cancelled registration #" + id);
     }
 
-    // --------------------------------------------------
-    // Get authenticated user
-    // --------------------------------------------------
-
-    private User getAuthenticatedUser() {
-
-        Authentication authentication =
-                SecurityContextHolder
-                        .getContext()
-                        .getAuthentication();
-
-        if (authentication == null
-                || !authentication.isAuthenticated()) {
-
-            throw new AccessDeniedException(
-                    "User is not authenticated"
-            );
+    private void recordAudit(String actor, String action, Long entityId, String details) {
+        if (auditLogDao != null) {
+            auditLogDao.record(actor, action, "REGISTRATION", entityId, details);
         }
-
-        String email = authentication.getName();
-
-        return userRepository.findByEmail(email)
-                .orElseThrow(() ->
-                        new ResourceNotFoundException(
-                                "Authenticated user not found"
-                        ));
     }
 }

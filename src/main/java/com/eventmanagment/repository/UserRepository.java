@@ -12,6 +12,7 @@ import java.util.Optional;
 public interface UserRepository extends JpaRepository<User, Long> {
     Optional<User> findByEmail(String email);
     Optional<User> findByEmailAndRole(String email, String role);
+    boolean existsByRole(String role);
 
     @Query("SELECT u FROM User u WHERE LOWER(u.name) = LOWER(:identifier) OR LOWER(u.email) = LOWER(:identifier)")
     Optional<User> findByNameOrEmail(@Param("identifier") String identifier);

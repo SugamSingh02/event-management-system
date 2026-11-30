@@ -100,6 +100,23 @@ public class GlobalExceptionHandler {
                 .body(body);
     }
 
+    @ExceptionHandler(BusinessRuleException.class)
+    public ResponseEntity<Map<String, Object>> handleBusinessRuleException(
+            BusinessRuleException ex) {
+
+        Map<String, Object> body = createBaseResponse(
+                HttpStatus.BAD_REQUEST,
+                "Bad Request"
+        );
+
+        body.put("errorCode", ex.getErrorCode());
+        body.put("message", ex.getMessage());
+
+        return ResponseEntity
+                .badRequest()
+                .body(body);
+    }
+
     @ExceptionHandler({
             IllegalArgumentException.class,
             IllegalStateException.class

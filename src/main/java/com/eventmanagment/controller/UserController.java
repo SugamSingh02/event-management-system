@@ -1,6 +1,10 @@
 package com.eventmanagment.controller;
 
+import com.eventmanagment.dao.AuditLogDao;
+import com.eventmanagment.dto.LoginRequest;
 import com.eventmanagment.dto.UserDTO;
+import com.eventmanagment.model.UserRole;
+import com.eventmanagment.service.LoginRateLimiter;
 import com.eventmanagment.service.UserService;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
@@ -26,15 +30,21 @@ public class UserController {
     private final UserService userService;
     private final AuthenticationManager authenticationManager;
     private final SecurityContextRepository securityContextRepository;
+    private final LoginRateLimiter loginRateLimiter;
+    private final AuditLogDao auditLogDao;
 
     public UserController(
             UserService userService,
             AuthenticationManager authenticationManager,
-            SecurityContextRepository securityContextRepository) {
+            SecurityContextRepository securityContextRepository,
+            LoginRateLimiter loginRateLimiter,
+            AuditLogDao auditLogDao) {
 
         this.userService = userService;
         this.authenticationManager = authenticationManager;
         this.securityContextRepository = securityContextRepository;
+        this.loginRateLimiter = loginRateLimiter;
+        this.auditLogDao = auditLogDao;
     }
 
     @GetMapping
@@ -47,23 +57,32 @@ public class UserController {
         return ResponseEntity.ok(userService.getUserById(id));
     }
 
+    @GetMapping("/me")
+    public ResponseEntity<?> getCurrentUser() {
+        UserDTO user = userService.getCurrentUser();
+        if (user == null) {
+            return ResponseEntity.status(HttpStatus.UNAUTHORIZED).build();
+        }
+        return ResponseEntity.ok(user);
+    }
+
     @PostMapping("/login")
     public ResponseEntity<?> login(
-            @RequestBody Map<String, String> request,
+            @RequestBody LoginRequest request,
             HttpServletRequest httpRequest,
             HttpServletResponse httpResponse) {
 
-        String identifier = request.get("identifier");
-
-        if (identifier == null || identifier.isBlank()) {
-            identifier = request.get("email");
+        String clientIp = httpRequest.getRemoteAddr();
+        if (!loginRateLimiter.allowRequest(clientIp)) {
+            return ResponseEntity.status(HttpStatus.TOO_MANY_REQUESTS)
+                    .body(Map.of("message", "Too many login attempts. Please wait a minute and try again."));
         }
 
-        String password = request.get("password");
-        String role = request.get("role");
+        String identifier = request.resolvedIdentifier();
+        String password = request.password();
+        String role = request.role();
 
-        if (identifier == null || identifier.isBlank()
-                || password == null || password.isBlank()) {
+        if (identifier.isBlank() || password == null || password.isBlank()) {
             return ResponseEntity.badRequest()
                     .body(Map.of("message", "Identifier and password are required"));
         }
@@ -78,15 +97,13 @@ public class UserController {
                     );
 
             if (role != null && !role.isBlank()) {
-
-                String requestedRole =
-                        role.trim().toUpperCase();
+                UserRole requestedRole = UserRole.fromString(role);
 
                 boolean roleMatches = authentication.getAuthorities()
                         .stream()
                         .anyMatch(authority ->
                                 authority.getAuthority()
-                                        .equals("ROLE_" + requestedRole));
+                                        .equals(requestedRole.authority()));
 
                 if (!roleMatches) {
                     SecurityContextHolder.clearContext();
@@ -114,11 +131,15 @@ public class UserController {
             Long userId =
                     userService.findUserIdByIdentifier(identifier);
 
-            return ResponseEntity.ok(
-                    userService.getUserById(userId)
-            );
+            UserDTO loggedIn = userService.getUserById(userId);
+            auditLogDao.record(loggedIn.getEmail(), "USER_LOGIN", "USER", userId,
+                    "Logged in as " + loggedIn.getRole());
+
+            return ResponseEntity.ok(loggedIn);
 
         } catch (BadCredentialsException ex) {
+            auditLogDao.record(identifier, "USER_LOGIN_FAILED", "USER", null,
+                    "Invalid credentials from " + clientIp);
 
             return ResponseEntity.status(HttpStatus.UNAUTHORIZED)
                     .body(Map.of(

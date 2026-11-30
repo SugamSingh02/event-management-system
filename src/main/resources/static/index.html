@@ -8,6 +8,7 @@
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet" />
+    <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>📅</text></svg>" />
     <link rel="stylesheet" href="styles.css" />
 </head>
 <body>
@@ -216,6 +217,10 @@
                             <kbd>CTRL K</kbd>
                         </label>
                         <span id="role-badge" class="role-badge">ADMIN</span>
+                        <button id="profile-button" class="secondary-btn" type="button">
+                            <span>Profile</span>
+                            <span>◈</span>
+                        </button>
                         <button id="logout-button" class="secondary-btn" type="button">
                             <span>Logout</span>
                             <span>↗</span>
@@ -316,6 +321,10 @@
                         </label>
                     <label><span>Capacity</span><input type="number" name="capacity" min="1" required /></label>
                 </div>
+                <label id="event-edit-organizer-wrap" class="hidden">
+                    <span>Assigned Organizer (JDBC Transaction)</span>
+                    <select id="event-edit-organizer-select" name="organizerId"></select>
+                </label>
                 <div class="edit-form-note">Existing confirmed registrations are preserved. Capacity cannot be reduced below the number already registered.</div>
                 <div class="modal-form-actions">
                     <button type="button" class="action-btn" id="event-edit-cancel">Cancel</button>
@@ -324,6 +333,50 @@
             </form>
         </div>
     </div>
+
+    <!-- PROFILE MODAL -->
+    <div id="profile-modal" class="event-modal hidden" role="dialog" aria-modal="true" aria-labelledby="profile-modal-title">
+        <div class="event-modal-backdrop" data-close-profile-modal></div>
+        <div class="event-modal-card event-edit-card">
+            <button id="profile-modal-close" class="event-modal-close" type="button" aria-label="Close profile settings">×</button>
+            <div class="event-modal-eyebrow">ACCOUNT SETTINGS</div>
+            <div class="event-modal-header edit-modal-header">
+                <div>
+                    <h2 id="profile-modal-title">My Profile</h2>
+                    <p>Update your personal contact details or set a new password.</p>
+                </div>
+            </div>
+            <form id="profile-form" class="management-form event-edit-form">
+                <div class="form-grid">
+                    <label><span>Full Name</span><input type="text" name="name" required /></label>
+                    <label><span>Phone</span><input type="text" name="phone" required /></label>
+                </div>
+                <label><span>Email</span><input type="email" name="email" required /></label>
+                <label><span>New Password (optional, min 6 chars)</span><input type="password" name="password" minlength="6" placeholder="Leave blank to keep current password" /></label>
+                <div class="modal-form-actions">
+                    <button type="button" class="action-btn" id="profile-cancel">Cancel</button>
+                    <button type="submit" class="primary-btn">Update profile ↗</button>
+                </div>
+            </form>
+        </div>
+    </div>
+
+    <!-- THEMED CONFIRMATION MODAL -->
+    <div id="confirm-modal" class="event-modal hidden" role="dialog" aria-modal="true" aria-labelledby="confirm-modal-title">
+        <div class="event-modal-backdrop" data-confirm-cancel></div>
+        <div class="event-modal-card confirm-modal-card">
+            <div class="event-modal-eyebrow">CONFIRM ACTION</div>
+            <h2 id="confirm-modal-title">Are you sure?</h2>
+            <p id="confirm-modal-message" class="confirm-modal-message"></p>
+            <div class="modal-form-actions">
+                <button type="button" class="action-btn" id="confirm-modal-cancel" data-confirm-cancel>Keep as is</button>
+                <button type="button" class="primary-btn btn-danger-solid" id="confirm-modal-accept">Confirm</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- TOAST NOTIFICATIONS -->
+    <div id="toast-region" class="toast-region" aria-live="polite" aria-atomic="true"></div>
 
     <script src="app.js"></script>
 </body>

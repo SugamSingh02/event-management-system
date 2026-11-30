@@ -20,6 +20,9 @@ CREATE TABLE IF NOT EXISTS users (
     role VARCHAR(20) NOT NULL,
     created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
 
+    INDEX idx_users_role (role),
+    INDEX idx_users_name (name),
+
     CONSTRAINT chk_user_role
         CHECK (role IN ('ADMIN', 'ORGANIZER', 'ATTENDEE'))
 );
@@ -39,6 +42,11 @@ CREATE TABLE IF NOT EXISTS events (
     available_seats INT NOT NULL,
     organizer_id BIGINT NOT NULL,
     created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+
+    INDEX idx_events_date (event_date),
+    INDEX idx_events_organizer (organizer_id),
+    INDEX idx_events_available_seats (available_seats),
+    INDEX idx_events_location (location),
 
     CONSTRAINT chk_event_capacity
         CHECK (capacity >= 1),
@@ -68,6 +76,9 @@ CREATE TABLE IF NOT EXISTS registrations (
     status VARCHAR(20) NOT NULL,
     registered_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
 
+    INDEX idx_registrations_user (user_id),
+    INDEX idx_registrations_status (status),
+
     CONSTRAINT fk_registration_event
         FOREIGN KEY (event_id)
         REFERENCES events(id)
@@ -83,4 +94,22 @@ CREATE TABLE IF NOT EXISTS registrations (
 
     CONSTRAINT chk_registration_status
         CHECK (status IN ('CONFIRMED', 'CANCELLED'))
+);
+
+
+-- ============================================
+-- AUDIT LOGS
+-- ============================================
+
+CREATE TABLE IF NOT EXISTS audit_logs (
+    id BIGINT PRIMARY KEY AUTO_INCREMENT,
+    actor_email VARCHAR(255) NOT NULL,
+    action VARCHAR(80) NOT NULL,
+    entity_type VARCHAR(50) NOT NULL,
+    entity_id BIGINT NULL,
+    details VARCHAR(500) NOT NULL,
+    created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+
+    INDEX idx_audit_created_at (created_at),
+    INDEX idx_audit_action (action)
 );
